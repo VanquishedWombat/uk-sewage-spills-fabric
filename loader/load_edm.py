@@ -3,8 +3,13 @@
 import argparse
 from openpyxl import load_workbook
 from pathlib import Path
+from column_map import COLUMN_MAP, IGNORED_HEADINGS
 
-DATA_DIR = Path(r"./data")   # path to files parent folder containing 2020, 2021, ...
+REQUIRED = {
+    "company_name", "site_name_ea", "permit_ref_ea", "activity_ref",
+    "shellfish_water", "bathing_water", "spill_duration", "spill_count",
+    "edm_operational_pct",
+}
 
 def find_workbooks(folder, skip):
     """Yield each workbook, leaving out Excel lock files and any skipped names."""
@@ -21,17 +26,60 @@ def clean(value):
     return " ".join(str(value).split())
 
 def find_heading_row(ws):
-    """Find the headings row by scanning the first 20 rows looking for a cell containing "water company". If not found raise and error. """
+    """Find the headings row by scanning the first 20 rows looking for a cell containing "water company name". If not found raise an error. """
     for number, row in enumerate(ws.iter_rows(max_row=20, values_only=True), start=1):
         for value in row:
             # value is one cell
-            cleanVal = clean(value)
-            if "water company" in cleanVal.lower():
+            clean_val = clean(value)
+            if "water company name" in clean_val.lower():
                 return number
 
     raise ValueError(f"No heading row found in {ws.title} within first 20 rows.")
 
+def map_columns(heading_values):
+    """Return a dictionary of standard column name to position in the row."""
+    positions = {}
 
+    for col, value in enumerate(heading_values):
+        heading = clean(value).lower()
+
+        if heading == "" or heading in IGNORED_HEADINGS:
+            continue
+
+        if heading not in COLUMN_MAP:
+            raise ValueError(f"Unknown heading: {heading!r}")
+
+        name = COLUMN_MAP[heading]
+
+        if name in positions:
+            raise ValueError(f"Two headings both map to {name}")
+
+        positions[name] = col
+
+    return positions
+
+def read_rows(ws, heading_row, positions):
+    """Yield each data row as a dictionary of standard column name to text."""
+    first = heading_row + 1
+
+    for number, row in enumerate(ws.iter_rows(min_row=first, values_only=True), start=first):
+        record = {}
+
+        for name, col in positions.items():
+            value = row[col] if col < len(row) else None
+            record[name] = None if value is None else str(value)
+
+        if all(value is None for value in record.values()):
+            continue
+
+        record["source_row"] = number
+        yield record
+
+def filled_rows(ws, heading_row):
+    """Return the Excel row numbers below the headings that hold any value at all."""
+    first = heading_row + 1
+    rows = enumerate(ws.iter_rows(min_row=first, values_only=True), start=first)
+    return {number for number, row in rows if any(value is not None for value in row)}
 
 def main():
     parser = argparse.ArgumentParser(
@@ -45,10 +93,13 @@ def main():
     if not args.folder.is_dir():
         parser.error(f"folder not found: {args.folder.resolve()}")
 
-    file_count = sheet_count = 0
+    file_count = sheet_count = row_count = 0
+
     for path in find_workbooks(args.folder, args.skip):
         file_count += 1
-        print(f"\n{path.relative_to(args.folder)}")
+        year = path.relative_to(args.folder).parts[0]
+
+        # print(f"\n{path.relative_to(args.folder)}")
 
         wb = load_workbook(path, read_only=True, data_only=True)
         for ws in wb.worksheets:
@@ -58,18 +109,47 @@ def main():
 
             sheet_count += 1
             hidden = "" if ws.sheet_state == "visible" else f"  ({ws.sheet_state})"
-            print(f"    {ws.title!r}{hidden}")
+            # print(f"    {ws.title!r}{hidden}")
 
             heading_row = find_heading_row(ws)
+            
+            heading_values = next(ws.iter_rows(min_row=heading_row, max_row=heading_row, values_only=True))
 
-            year = path.relative_to(args.folder).parts[0]
+            for heading in heading_values:
+                clean_val = clean(heading).lower()
+                if clean_val == "":
+                    continue
+                # headings.setdefault(clean_val, set()).add(year)
 
-            print(f"  File: {path} year: {year} heading row {heading_row}")
+                positions = map_columns(heading_values)
 
+            missing = REQUIRED - positions.keys()
+            if missing:
+                raise ValueError(f"{path.name} | {ws.title} is missing {missing}")
+
+            sheet_rows = 0
+            for record in read_rows(ws, heading_row, positions):
+                sheet_rows += 1
+
+            kept_rows = set()
+            for record in read_rows(ws, heading_row, positions):
+                kept_rows.add(record["source_row"])
+
+            lost_rows = filled_rows(ws, heading_row) - kept_rows
+            if lost_rows:
+                raise ValueError(
+                    f"{path.name} | {ws.title}: {len(lost_rows)} rows lost, "
+                    f"Excel rows {sorted(lost_rows)[:10]}"
+                )
+
+            row_count += len(kept_rows)
+            print(year, ws.title, len(kept_rows))
 
         wb.close()
 
-    print(f"\n{file_count} files, {sheet_count} sheets")
+    print(f"\n{file_count} files, {sheet_count} sheets, {row_count} rows")
+    # for heading, years in sorted(headings.items()):
+    #     print(sorted(years), heading)
 
 if __name__ == "__main__":
     main()
