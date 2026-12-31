@@ -3,7 +3,22 @@
 import argparse
 from openpyxl import load_workbook
 from pathlib import Path
+
 from column_map import COLUMN_MAP, IGNORED_HEADINGS
+
+import pyodbc
+CONNECTION = (
+    "DRIVER={ODBC Driver 18 for SQL Server};"
+    r"SERVER=localhost\SQLEXPRESS;"
+    "DATABASE=uk_sewage_data;"
+    "Trusted_Connection=yes;"
+    "TrustServerCertificate=yes;"
+)
+
+SOURCE_COLUMNS = ["source_year", "source_file", "source_sheet", "source_row"]
+INSERT_COLUMNS = SOURCE_COLUMNS + sorted(set(COLUMN_MAP.values()))
+BATCH_SIZE = 500
+
 
 REQUIRED = {
     "company_name", "site_name_ea", "permit_ref_ea", "activity_ref",
@@ -81,75 +96,93 @@ def filled_rows(ws, heading_row):
     rows = enumerate(ws.iter_rows(min_row=first, values_only=True), start=first)
     return {number for number, row in rows if any(value is not None for value in row)}
 
+def insert_rows(cursor, records):
+    """Insert a list of records into the source table, one batch at a time."""
+    columns = ", ".join(INSERT_COLUMNS)
+    markers = ", ".join("?" for _ in INSERT_COLUMNS)
+    sql = f"INSERT INTO dbo.overflow_return ({columns}) VALUES ({markers})"
+
+    rows = [tuple(record.get(name) for name in INSERT_COLUMNS) for record in records]
+    for start in range(0, len(rows), BATCH_SIZE):
+        cursor.executemany(sql, rows[start:start + BATCH_SIZE])
+
+
+def check_loaded(cursor, expected):
+    """Raise an error if SQL Server's row count differs from what was read, for any sheet."""
+    cursor.execute("""
+        SELECT source_file, source_sheet, COUNT(*)
+        FROM dbo.overflow_return
+        GROUP BY source_file, source_sheet
+    """)
+    loaded = {(file, sheet): count for file, sheet, count in cursor.fetchall()}
+
+    for key, count in expected.items():
+        if loaded.get(key, 0) != count:
+            raise ValueError(f"{key}: read {count} rows, SQL Server has {loaded.get(key, 0)}")
+
 def main():
     parser = argparse.ArgumentParser(
-        description="List the sheets in every .xlsx workbook under a folder.")
-    parser.add_argument("--folder", type=Path, default="data", 
+        description="Load the storm overflow annual returns into SQL Server.")
+    parser.add_argument("--folder", type=Path, default="data",
                         help="folder to search, including its subfolders")
     parser.add_argument("--skip", action="append", default=["summary data"], metavar="TEXT",
                         help="leave out files with TEXT in the name; can be repeated")
+    parser.add_argument("--years", nargs="+", required=True, metavar="YEAR",
+                        help="years to load, such as 2020 2021")
     args = parser.parse_args()
 
     if not args.folder.is_dir():
         parser.error(f"folder not found: {args.folder.resolve()}")
 
-    file_count = sheet_count = row_count = 0
+    conn = pyodbc.connect(CONNECTION)
+    cursor = conn.cursor()
+    cursor.fast_executemany = True
+
+    file_count = 0
+    expected = {}   # (file, sheet) -> number of rows read
 
     for path in find_workbooks(args.folder, args.skip):
-        file_count += 1
         year = path.relative_to(args.folder).parts[0]
-
-        # print(f"\n{path.relative_to(args.folder)}")
+        if year not in args.years:
+            continue
+        file_count += 1
 
         wb = load_workbook(path, read_only=True, data_only=True)
         for ws in wb.worksheets:
-
             if ws.title == "All WaSC":
                 continue
 
-            sheet_count += 1
-            hidden = "" if ws.sheet_state == "visible" else f"  ({ws.sheet_state})"
-            # print(f"    {ws.title!r}{hidden}")
-
             heading_row = find_heading_row(ws)
-            
             heading_values = next(ws.iter_rows(min_row=heading_row, max_row=heading_row, values_only=True))
-
-            for heading in heading_values:
-                clean_val = clean(heading).lower()
-                if clean_val == "":
-                    continue
-                # headings.setdefault(clean_val, set()).add(year)
-
-                positions = map_columns(heading_values)
+            positions = map_columns(heading_values)
 
             missing = REQUIRED - positions.keys()
             if missing:
                 raise ValueError(f"{path.name} | {ws.title} is missing {missing}")
 
-            sheet_rows = 0
-            for record in read_rows(ws, heading_row, positions):
-                sheet_rows += 1
-
-            kept_rows = set()
-            for record in read_rows(ws, heading_row, positions):
-                kept_rows.add(record["source_row"])
-
-            lost_rows = filled_rows(ws, heading_row) - kept_rows
+            records = list(read_rows(ws, heading_row, positions))
+            lost_rows = filled_rows(ws, heading_row) - {record["source_row"] for record in records}
             if lost_rows:
                 raise ValueError(
                     f"{path.name} | {ws.title}: {len(lost_rows)} rows lost, "
                     f"Excel rows {sorted(lost_rows)[:10]}"
                 )
 
-            row_count += len(kept_rows)
-            print(year, ws.title, len(kept_rows))
+            for record in records:
+                record["source_year"] = int(year)
+                record["source_file"] = path.name
+                record["source_sheet"] = ws.title
 
+            insert_rows(cursor, records)
+            expected[(path.name, ws.title)] = len(records)
+            print(year, ws.title, len(records))
         wb.close()
 
-    print(f"\n{file_count} files, {sheet_count} sheets, {row_count} rows")
-    # for heading, years in sorted(headings.items()):
-    #     print(sorted(years), heading)
+    check_loaded(cursor, expected)
+    conn.commit()
+    conn.close()
+
+    print(f"\n{file_count} files, {len(expected)} sheets, {sum(expected.values())} rows loaded")
 
 if __name__ == "__main__":
     main()
