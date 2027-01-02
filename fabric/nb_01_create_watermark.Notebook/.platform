@@ -1,0 +1,11 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "Notebook",
+    "displayName": "nb_01_create_watermark"
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "c5497079-2536-a0db-4ecb-7ad987a19f02"
+  }
+}
