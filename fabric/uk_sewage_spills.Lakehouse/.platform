@@ -1,0 +1,11 @@
+{
+  "$schema": "https://developer.microsoft.com/json-schemas/fabric/gitIntegration/platformProperties/2.0.0/schema.json",
+  "metadata": {
+    "type": "Lakehouse",
+    "displayName": "uk_sewage_spills"
+  },
+  "config": {
+    "version": "2.0",
+    "logicalId": "e5401d0e-5202-9a3f-42e3-bbd0036d71de"
+  }
+}
